@@ -51,6 +51,8 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
     private static final int REQ_EXPORT_PDF = 42;
     private static final int REQ_SAVE_BACKUP = 43;
     private static final int REQ_LOAD_BACKUP = 44;
+    static final int REQ_SAVE_CFD = 45;
+    static final int REQ_LOAD_CFD = 46;
 
     static final int BG = Color.rgb(24, 24, 27);
     static final int CARD = Color.rgb(39, 39, 42);
@@ -70,11 +72,12 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
 
     private LinearLayout content;
     private ScrollView scroll;
-    private Button tabScan, tabStock, tabProducts;
+    private Button tabScan, tabStock, tabProducts, tabCfd;
     private TextView status;
     private boolean nfcWasOff;
 
-    private boolean onStockPage, onProductsPage;
+    private boolean onStockPage, onProductsPage, onCfdPage;
+    private CfdPage cfd;
     private Result lastResult;
     private String stockFilter = "";
 
@@ -111,6 +114,7 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
         stock = new StockStore(this);
         web = new WebSync(this);
         updater = new Updater(this);
+        cfd = new CfdPage(this);
         stock.onChange = () -> web.schedule(stock, db);
         // counts changed on min3dstudio.com (owner page) arrive here: redraw the stock page
         web.onRemoteChanged = () -> {
@@ -129,7 +133,8 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.setPadding(dp(20), dp(12), dp(12), dp(8));
-        TextView brand = text("Min3D Studio", 20, FG, true);
+        TextView brand = text("Min3D Studio", 17, FG, true);
+        brand.setSingleLine(true);
         bar.addView(brand, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         tabScan = tab("Scan");
         tabStock = tab("Stock");
@@ -142,9 +147,12 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
         });
         tabProducts = tab("3D");
         tabProducts.setOnClickListener(v -> showProductsPage());
+        tabCfd = tab("CFD");
+        tabCfd.setOnClickListener(v -> showCfdPage());
         bar.addView(tabScan);
         bar.addView(tabStock);
         bar.addView(tabProducts);
+        bar.addView(tabCfd);
         root.addView(bar);
 
         scroll = new ScrollView(this);
@@ -162,6 +170,7 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
     @Override
     protected void onResume() {
         super.onResume();
+        if (onCfdPage) cfd.onResume();
         if (web != null) web.startAuto(stock, db); // automatic two-way sync while the app is open
         if (updater != null) {
             updater.onResume();    // continue an update after "Install unknown apps" was allowed
@@ -210,6 +219,7 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
     /** Called on a binder thread. */
     @Override
     public void onTagDiscovered(Tag tag) {
+        if (onCfdPage) return; // a bank card near the phone must not wipe a half-filled CFD form
         runOnUiThread(() -> {
             if (onScan()) setStatus("Reading tag… keep the phone still", MUTED);
         });
@@ -271,6 +281,7 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
     private void showScanPage() {
         onStockPage = false;
         onProductsPage = false;
+        onCfdPage = false;
         highlightTabs();
         if (lastResult == null) showIdle();
         else if (lastResult.error != null) showMessage(lastResult.error, ERR, false);
@@ -452,6 +463,7 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
     private void showProductsPage() {
         onStockPage = false;
         onProductsPage = true;
+        onCfdPage = false;
         highlightTabs();
         content.removeAllViews();
         content.addView(text("3D products", 24, FG, true));
@@ -480,11 +492,24 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
         scroll.scrollTo(0, 0);
     }
 
+    // ---------------- CFD page (checklist + revenue) ----------------
+
+    private void showCfdPage() {
+        if (onCfdPage) return; // tapping the open tab keeps what is typed in the form
+        onStockPage = false;
+        onProductsPage = false;
+        onCfdPage = true;
+        highlightTabs();
+        cfd.show(content);
+        scroll.scrollTo(0, 0);
+    }
+
     // ---------------- Stock page ----------------
 
     private void showStockPage() {
         onStockPage = true;
         onProductsPage = false;
+        onCfdPage = false;
         highlightTabs();
         content.removeAllViews();
         if (db == null) {
@@ -908,19 +933,23 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
     }
 
     private void startLoadBackup() {
+        openCsv(REQ_LOAD_BACKUP);
+    }
+
+    void openCsv(int req) {
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);
         i.setType("*/*");
         i.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"text/csv", "text/comma-separated-values", "text/plain",
                 "application/csv", "application/vnd.ms-excel", "application/octet-stream"});
         try {
-            startActivityForResult(i, REQ_LOAD_BACKUP);
+            startActivityForResult(i, req);
         } catch (Exception e) {
             Toast.makeText(this, "No file manager available.", Toast.LENGTH_LONG).show();
         }
     }
 
-    private void createDocument(String mime, String fileName, int req) {
+    void createDocument(String mime, String fileName, int req) {
         Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);
         i.setType(mime);
@@ -937,7 +966,11 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
         super.onActivityResult(requestCode, resultCode, data);
         if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
         final Uri uri = data.getData();
-        if (requestCode == REQ_EXPORT_PDF) {
+        if (requestCode == REQ_SAVE_CFD) {
+            cfd.writeBackup(uri);
+        } else if (requestCode == REQ_LOAD_CFD) {
+            cfd.readBackup(uri);
+        } else if (requestCode == REQ_EXPORT_PDF) {
             String when = new SimpleDateFormat("d MMM yyyy, HH:mm", Locale.ENGLISH).format(new Date());
             try (OutputStream out = getContentResolver().openOutputStream(uri)) {
                 if (out == null) throw new IOException("no stream");
@@ -1031,11 +1064,11 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
         return b;
     }
 
-    private LinearLayout.LayoutParams half() {
+    LinearLayout.LayoutParams half() {
         return new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
     }
 
-    private LinearLayout.LayoutParams halfLeft() {
+    LinearLayout.LayoutParams halfLeft() {
         LinearLayout.LayoutParams lp = half();
         lp.setMargins(0, 0, dp(8), 0);
         return lp;
@@ -1045,10 +1078,11 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
         styleTab(tabScan, onScan());
         styleTab(tabStock, onStockPage);
         styleTab(tabProducts, onProductsPage);
+        styleTab(tabCfd, onCfdPage);
     }
 
     private boolean onScan() {
-        return !onStockPage && !onProductsPage;
+        return !onStockPage && !onProductsPage && !onCfdPage;
     }
 
     private Button tab(String label) {
@@ -1058,7 +1092,7 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
         b.setTextSize(14);
         b.setMinWidth(0);
         b.setMinimumWidth(0);
-        b.setPadding(dp(14), 0, dp(14), 0);
+        b.setPadding(dp(10), 0, dp(10), 0);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(38));
         lp.setMargins(dp(4), 0, 0, 0);
         b.setLayoutParams(lp);
@@ -1101,7 +1135,7 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
                 .show();
     }
 
-    private Button button(String label, boolean primary) {
+    Button button(String label, boolean primary) {
         Button b = new Button(this);
         b.setText(label);
         b.setAllCaps(false);
@@ -1116,7 +1150,7 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
         return b;
     }
 
-    private LinearLayout card() {
+    LinearLayout card() {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         GradientDrawable cg = new GradientDrawable();
@@ -1151,7 +1185,7 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
         return sw;
     }
 
-    private void row(LinearLayout parent, String k, String v) {
+    void row(LinearLayout parent, String k, String v) {
         LinearLayout r = new LinearLayout(this);
         r.setOrientation(LinearLayout.HORIZONTAL);
         r.setPadding(0, dp(5), 0, dp(5));
@@ -1164,7 +1198,7 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
         parent.addView(r);
     }
 
-    private TextView text(String s, float sp, int color, boolean bold) {
+    TextView text(String s, float sp, int color, boolean bold) {
         TextView t = new TextView(this);
         t.setText(s);
         t.setTextSize(sp);
@@ -1173,7 +1207,7 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
         return t;
     }
 
-    private void hideKeyboard(View v) {
+    void hideKeyboard(View v) {
         InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
         if (imm != null) imm.hideSoftInputFromWindow(v.getWindowToken(), 0);
     }
@@ -1208,7 +1242,7 @@ public class MainActivity extends Activity implements NfcAdapter.ReaderCallback 
         }
     }
 
-    private int dp(int v) {
+    int dp(int v) {
         return Math.round(v * getResources().getDisplayMetrics().density);
     }
 }
